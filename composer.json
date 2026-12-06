@@ -1,0 +1,47 @@
+{
+    "name": "iamirnet/exchange-connector",
+    "description": "The shared half of the exchange connectors: one response shape, one proxy setting, signing, and a websocket client",
+    "keywords": [
+        "exchange",
+        "connector",
+        "api",
+        "rest",
+        "websocket",
+        "proxy"
+    ],
+    "homepage": "https://php.iamir.net/packages/exchange-connector",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "iamirnet",
+            "email": "me@iamir.net",
+            "homepage": "https://iamir.net",
+            "role": "Developer"
+        }
+    ],
+    "autoload": {
+        "psr-4": {
+            "iAmirNet\\Exchange\\": "src/"
+        },
+        "files": [
+            "src/helpers.php"
+        ]
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true,
+    "require": {
+        "php": "^7.4|^8.0",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "iamirnet/curl": "*"
+    },
+    "repositories": [
+        {
+            "type": "path",
+            "url": "../curl",
+            "options": {
+                "symlink": true
+            }
+        }
+    ]
+}
