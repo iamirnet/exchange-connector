@@ -177,4 +177,47 @@ $check((new ReflectionClass('iAmirNet\Exchange\Connector'))->hasMethod('through'
 $check(!(new ReflectionClass('iAmirNet\Exchange\Connector'))->hasMethod('request'), 'the base connector carries no transport');
 $check((new ReflectionClass('iAmirNet\Exchange\HttpConnector'))->hasMethod('request'), 'the HTTP connector carries the transport');
 
+// ---- permessage-deflate, which the market streams of several exchanges accept
+$socket = new Socket('wss://example.test/ws');
+$check($socket->deflate === true, 'the handshake offers compression by default');
+$check($socket->deflated === false && $socket->extensions === null, 'nothing is compressed before a handshake');
+
+class DeflateProbe extends Socket
+{
+    public function negotiated(string $extensions, bool $reset = true)
+    {
+        $this->extensions = $extensions;
+        $this->deflated = true;
+        $this->deflate_reset = $reset;
+        return $this;
+    }
+
+    public function unpack(string $payload): string
+    {
+        return $this->decompress($payload);
+    }
+}
+
+$deflate = function (string $text) {
+    $context = deflate_init(ZLIB_ENCODING_RAW);
+    $packed = deflate_add($context, $text, ZLIB_SYNC_FLUSH);
+    return substr($packed, 0, -4);
+};
+
+$probe = (new DeflateProbe('wss://example.test/ws'))->negotiated('permessage-deflate; server_no_context_takeover');
+$payload = (string)json_encode(['e' => 'depthUpdate', 'E' => 1796592298431, 's' => 'BTCUSDT',
+    'b' => array_fill(0, 20, ['46549.79000000', '0.75538000']),
+    'a' => array_fill(0, 20, ['46550.11000000', '1.20011000'])]);
+$packed = $deflate($payload);
+$check(strlen($packed) < strlen($payload), 'a market data payload compresses');
+$check($probe->unpack($packed) === $payload, 'a compressed message inflates to what was sent');
+$check($probe->unpack($deflate($payload)) === $payload, 'each message inflates on its own when the server says so');
+
+$kept = (new DeflateProbe('wss://example.test/ws'))->negotiated('permessage-deflate', false);
+$context = deflate_init(ZLIB_ENCODING_RAW);
+$one = substr(deflate_add($context, '{"a":1}', ZLIB_SYNC_FLUSH), 0, -4);
+$two = substr(deflate_add($context, '{"a":2}', ZLIB_SYNC_FLUSH), 0, -4);
+$check($kept->unpack($one) === '{"a":1}' && $kept->unpack($two) === '{"a":2}', 'a kept context inflates a stream of messages');
+$check($probe->unpack('not deflate at all') === 'not deflate at all', 'a payload that is not compressed is returned as it is');
+
 echo "ok: {$checks} checks passed" . PHP_EOL;

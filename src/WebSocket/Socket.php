@@ -8,6 +8,10 @@
  * leaves what is inside them to the caller, so both the spot stream (JSON
  * text) and the futures stream (gzip binary) sit on top of it.
  *
+ * It also negotiates permessage-deflate (RFC 7692), which the market
+ * streams of several exchanges accept: the payloads are text and compress
+ * to a fraction of their size, so the same data arrives in fewer packets.
+ *
  * It does not go through iAmirNet\Curl: a websocket needs to write frames
  * on a connection that stays open after the handshake, which the cURL
  * extension does not expose to PHP. Everything over HTTP in this package
@@ -67,6 +71,35 @@ class Socket
     public $proxy = null;
 
     /**
+     * @var bool Whether permessage-deflate is offered in the handshake. A
+     *           server that does not answer with it sends plain frames, so
+     *           this costs nothing where it is not supported.
+     */
+    public $deflate = true;
+
+    /**
+     * @var string|null The extensions the server agreed to, as it wrote them.
+     */
+    public $extensions = null;
+
+    /**
+     * @var bool Whether the server compresses the frames it sends.
+     */
+    public $deflated = false;
+
+    /**
+     * @var bool Whether each compressed message is independent, which is what
+     *           server_no_context_takeover means.
+     */
+    protected $deflate_reset = false;
+
+    /**
+     * @var mixed The inflate context, kept between messages unless the
+     *            server starts each one afresh.
+     */
+    protected $inflate = null;
+
+    /**
      * @var string|null The reason the last close or read failure gives.
      */
     public $error = null;
@@ -74,7 +107,7 @@ class Socket
     /**
      * @var array The frame being assembled while a message is fragmented.
      */
-    protected $partial = ['opcode' => null, 'payload' => ''];
+    protected $partial = ['opcode' => null, 'payload' => '', 'deflated' => false];
 
     /**
      * @param string $url The url to connect to.
@@ -158,6 +191,8 @@ Host: " . $parts['host'] . ':' . $port . "
             'Sec-WebSocket-Version: 13',
             'User-Agent: iAmirNet/Exchange-PHP-SDK',
         ];
+        if ($this->deflate && function_exists('inflate_init'))
+            $lines[] = 'Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover';
         foreach ($this->headers as $index => $value)
             $lines[] = "{$index}: {$value}";
         @fwrite($handle, implode("\r\n", $lines) . "\r\n\r\n");
@@ -182,9 +217,22 @@ Host: " . $parts['host'] . ':' . $port . "
             throw new ExchangeException('The websocket handshake returned a wrong Sec-WebSocket-Accept.');
         }
 
+        $this->extensions = null;
+        $this->deflated = false;
+        $this->deflate_reset = false;
+        $this->inflate = null;
+        foreach (explode("\r\n", $response) as $line)
+            if (stripos($line, 'sec-websocket-extensions:') === 0) {
+                $this->extensions = trim(substr($line, strlen('sec-websocket-extensions:')));
+                if (stripos($this->extensions, 'permessage-deflate') !== false) {
+                    $this->deflated = true;
+                    $this->deflate_reset = stripos($this->extensions, 'server_no_context_takeover') !== false;
+                }
+            }
+
         stream_set_blocking($handle, false);
         $this->handle = $handle;
-        $this->partial = ['opcode' => null, 'payload' => ''];
+        $this->partial = ['opcode' => null, 'payload' => '', 'deflated' => false];
         $this->error = null;
         return $this;
     }
@@ -299,6 +347,7 @@ Host: " . $parts['host'] . ':' . $port . "
             $first = ord($header[0]);
             $second = ord($header[1]);
             $final = (bool)($first & 0x80);
+            $compressed = (bool)($first & 0x40);
             $opcode = $first & 0x0F;
             $masked = (bool)($second & 0x80);
             $length = $second & 0x7F;
@@ -342,12 +391,15 @@ Host: " . $parts['host'] . ':' . $port . "
             if ($opcode === static::OP_CONTINUATION) {
                 $this->partial['payload'] .= $payload;
             } else {
-                $this->partial = ['opcode' => $opcode, 'payload' => $payload];
+                $this->partial = ['opcode' => $opcode, 'payload' => $payload, 'deflated' => $compressed];
             }
             if (!$final)
                 continue;
-            $message = ['opcode' => (int)$this->partial['opcode'], 'payload' => $this->partial['payload']];
-            $this->partial = ['opcode' => null, 'payload' => ''];
+            $body = $this->partial['payload'];
+            if (!empty($this->partial['deflated']))
+                $body = $this->decompress($body);
+            $message = ['opcode' => (int)$this->partial['opcode'], 'payload' => $body];
+            $this->partial = ['opcode' => null, 'payload' => '', 'deflated' => false];
             return $message;
         }
     }
@@ -385,6 +437,32 @@ Host: " . $parts['host'] . ':' . $port . "
             $buffer .= $chunk;
         }
         return $buffer;
+    }
+
+    /**
+     * Inflates a message the server compressed with permessage-deflate.
+     *
+     * A message's deflate block arrives without its final empty block, so
+     * the four bytes RFC 7692 strips are put back before inflating. The
+     * context is kept between messages unless the server said it starts
+     * each one afresh.
+     *
+     * @param string $payload The compressed bytes.
+     * @return string The text, or the payload itself when it cannot be read.
+     */
+    public function decompress(string $payload): string
+    {
+        if ($payload === '' || !function_exists('inflate_init'))
+            return $payload;
+        if ($this->inflate === null || $this->deflate_reset)
+            $this->inflate = inflate_init(ZLIB_ENCODING_RAW);
+        $output = @inflate_add($this->inflate, $payload . "\x00\x00\xff\xff", ZLIB_SYNC_FLUSH);
+        if ($output === false || $output === null) {
+            $this->inflate = null;
+            $this->error = 'A compressed frame could not be inflated.';
+            return $payload;
+        }
+        return $output;
     }
 
     /**
