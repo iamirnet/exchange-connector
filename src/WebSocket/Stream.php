@@ -138,14 +138,36 @@ abstract class Stream
      */
     public function connect()
     {
-        $this->socket = new Socket($this->url, [
+        try {
+            $this->open($this->url);
+        } catch (ExchangeException $exception) {
+            // a host that does not resolve or refuses the connection is
+            // what the backup endpoint is for; trying it here means the
+            // first connect does not have to fail for the loop to find it
+            if (!$this->backup)
+                throw $exception;
+            $this->on_backup();
+            $this->open($this->url);
+        }
+        $this->seen = $this->pinged = microtime(true);
+        return $this;
+    }
+
+    /**
+     * Opens one endpoint.
+     *
+     * @param string $url The endpoint to open.
+     * @return void
+     * @throws ExchangeException When it cannot be opened.
+     */
+    protected function open(string $url)
+    {
+        $this->socket = new Socket($url, [
             'read_timeout' => $this->read_timeout,
             'verify' => $this->verify,
             'proxy' => $this->proxy,
         ]);
         $this->socket->connect();
-        $this->seen = $this->pinged = microtime(true);
-        return $this;
     }
 
     /**
