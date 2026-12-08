@@ -42,8 +42,9 @@ abstract class Stream
     public $socket = null;
 
     /**
-     * @var int How many seconds without a message trigger a heartbeat. The
-     *          documentation asks for a value under 30.
+     * @var int How often the heartbeat goes out, in seconds, whether messages
+     *          are arriving or not. The documentation asks for a value under
+     *          30. Zero turns it off.
      */
     public $heartbeat = 15;
 
@@ -418,7 +419,11 @@ abstract class Stream
     }
 
     /**
-     * Sends the heartbeat when the stream has been quiet for too long.
+     * Sends the heartbeat on a fixed beat. It used to wait for the stream to
+     * fall quiet, and a market stream never does: one that hears from the
+     * exchange many times a second went hours without a single heartbeat.
+     * FameEX never pings first, it only answers, so the client has to keep
+     * sending them while the data flows.
      *
      * @return void
      */
@@ -427,7 +432,7 @@ abstract class Stream
         if ($this->heartbeat <= 0)
             return;
         $now = microtime(true);
-        if (($now - $this->seen) < $this->heartbeat || ($now - $this->pinged) < $this->heartbeat)
+        if (($now - $this->pinged) < $this->heartbeat)
             return;
         $this->pinged = $now;
         $this->ping();

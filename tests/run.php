@@ -30,6 +30,7 @@ use iAmirNet\Exchange\Proxy;
 use iAmirNet\Exchange\Response;
 use iAmirNet\Exchange\WebSocket\OrderBook;
 use iAmirNet\Exchange\WebSocket\Socket;
+use iAmirNet\Exchange\WebSocket\Stream;
 
 $checks = 0;
 $check = function ($condition, $name) use (&$checks) {
@@ -82,94 +83,94 @@ $check(strpos($tunnel['header'][0], 'Proxy-Authorization: Basic ') === 0, 'the t
 $check(Proxy::stream('socks5://127.0.0.1:1080') === null, 'a socks proxy cannot tunnel a stream');
 $check(i_exchange_proxy('http://127.0.0.1:8080')['valid'] === true, 'the helper reads a proxy');
 
-// ---- gzip, which the futures stream packs everything but its heartbeat in
-$check(Socket::inflate('{"pong":1}') === '{"pong":1}', 'plain JSON is not inflated');
-$check(Socket::inflate(gzencode('{"channel":"x"}')) === '{"channel":"x"}', 'a gzip payload is inflated');
-
-// ---- the local order book
-$rest = new SnapshotProbe();
-$rest->snapshot = ['update_id' => '9164838', 'bids' => [['100', '1']], 'asks' => [['101', '2']]];
-$book = new OrderBook('BTCUSDT', $rest);
-$book->apply(['pre_update_id' => '9164830', 'last_update_id' => '9164837', 'bids' => [['100', '5']], 'asks' => []]);
-$check($book->ready === true, 'the first event seeds the book from a snapshot');
-$check($book->bids['100'] === '1', 'an event the snapshot already contains is discarded');
-$book->apply(['pre_update_id' => '9164839', 'last_update_id' => '9164840', 'bids' => [['100', '3'], ['99', '7']], 'asks' => [['101', '0']]]);
-$check($book->bids['100'] === '3' && $book->bids['99'] === '7', 'a later event updates the bids');
-$check(!isset($book->asks['101']), 'a zero quantity removes the level');
-$check($book->update_id === '9164840', 'the book keeps the last update id');
-$best = $book->best();
-$check($best['bid'][0] === '100' && $best['bid'][1] === '3', 'the best bid is the highest price');
-
-$before = $book->resyncs;
-$rest->snapshot = ['update_id' => '9164902', 'bids' => [['100', '1']], 'asks' => [['101', '2']]];
-$book->apply(['pre_update_id' => '9164899', 'last_update_id' => '9164901', 'bids' => [], 'asks' => []]);
-$check($book->resyncs === $before + 1, 'a gap in the update ids triggers a resync');
-$check($book->ready === true && $book->update_id === '9164902', 'the resync leaves the book on the new snapshot');
-$check($book->bids['100'] === '1', 'the resync replaces the levels with the snapshot');
-
-// a snapshot that stays older than the buffered events leaves the book unready
-$stale = new SnapshotProbe();
-$stale->snapshot = ['update_id' => '10', 'bids' => [['1', '1']], 'asks' => [['2', '1']]];
-$unready = new OrderBook('BTCUSDT', $stale);
-$unready->apply(['pre_update_id' => '98', 'last_update_id' => '99', 'bids' => [], 'asks' => []]);
-$check($unready->ready === false && $unready->error !== null, 'a snapshot older than the events is refused');
-
-$old = $book->applied;
-$book->apply(['pre_update_id' => '9164000', 'last_update_id' => '9164001', 'bids' => [['1', '1']], 'asks' => []]);
-$check($book->applied === $old && !isset($book->bids['1']), 'an event older than the book is ignored');
-
-$depth = $book->depth(1);
-$check(count($depth['bids']) === 1 && $depth['update_id'] === '9164902', 'the book renders as a depth payload');
-
-// ---- the websocket framing, over a stream in memory instead of a socket
-class SocketProbe extends Socket
-{
-    public function attach($handle)
-    {
-        $this->handle = $handle;
-        return $this;
-    }
-
-    public static function server_frame(int $opcode, string $payload, bool $final = true): string
-    {
-        $length = strlen($payload);
-        $header = chr(($final ? 0x80 : 0x00) | $opcode);
-        if ($length < 126) $header .= chr($length);
-        elseif ($length < 65536) $header .= chr(126) . pack('n', $length);
-        else $header .= chr(127) . pack('J', $length);
-        return $header . $payload;
-    }
-}
-
-$handle = fopen('php://temp', 'r+');
-$socket = (new SocketProbe('wss://example.test/ws'))->attach($handle);
-$check($socket->text('ping') === true, 'a text frame is written');
-rewind($handle);
-$written = stream_get_contents($handle);
-$check(ord($written[0]) === 0x81, 'the frame is a final text frame');
-$check((ord($written[1]) & 0x80) === 0x80, 'a client frame is masked');
-$check((ord($written[1]) & 0x7F) === 4, 'the payload length is in the header');
-$mask = substr($written, 2, 4);
-$masked = substr($written, 6);
-$unmasked = '';
-for ($index = 0; $index < strlen($masked); $index++)
-    $unmasked .= $masked[$index] ^ $mask[$index % 4];
-$check($unmasked === 'ping', 'the masked payload unmasks to what was sent');
-
-$handle = fopen('php://temp', 'r+');
-fwrite($handle, SocketProbe::server_frame(Socket::OP_TEXT, '{"event_rep":"","channel":"system"}'));
-fwrite($handle, SocketProbe::server_frame(Socket::OP_TEXT, '{"a":1}', false));
-fwrite($handle, SocketProbe::server_frame(Socket::OP_CONTINUATION, '{"b":2}'));
-fwrite($handle, SocketProbe::server_frame(Socket::OP_TEXT, str_repeat('x', 200)));
-rewind($handle);
-$socket = (new SocketProbe('wss://example.test/ws'))->attach($handle);
-$first = $socket->receive(1);
-$check($first && $first['payload'] === '{"event_rep":"","channel":"system"}', 'a server frame is read back');
-$second = $socket->receive(1);
-$check($second && $second['payload'] === '{"a":1}{"b":2}', 'a fragmented message is assembled');
-$third = $socket->receive(1);
-$check($third && strlen($third['payload']) === 200, 'a two byte length is read');
-
+// ---- gzip, which the futures stream packs everything but its heartbeat in
+$check(Socket::inflate('{"pong":1}') === '{"pong":1}', 'plain JSON is not inflated');
+$check(Socket::inflate(gzencode('{"channel":"x"}')) === '{"channel":"x"}', 'a gzip payload is inflated');
+
+// ---- the local order book
+$rest = new SnapshotProbe();
+$rest->snapshot = ['update_id' => '9164838', 'bids' => [['100', '1']], 'asks' => [['101', '2']]];
+$book = new OrderBook('BTCUSDT', $rest);
+$book->apply(['pre_update_id' => '9164830', 'last_update_id' => '9164837', 'bids' => [['100', '5']], 'asks' => []]);
+$check($book->ready === true, 'the first event seeds the book from a snapshot');
+$check($book->bids['100'] === '1', 'an event the snapshot already contains is discarded');
+$book->apply(['pre_update_id' => '9164839', 'last_update_id' => '9164840', 'bids' => [['100', '3'], ['99', '7']], 'asks' => [['101', '0']]]);
+$check($book->bids['100'] === '3' && $book->bids['99'] === '7', 'a later event updates the bids');
+$check(!isset($book->asks['101']), 'a zero quantity removes the level');
+$check($book->update_id === '9164840', 'the book keeps the last update id');
+$best = $book->best();
+$check($best['bid'][0] === '100' && $best['bid'][1] === '3', 'the best bid is the highest price');
+
+$before = $book->resyncs;
+$rest->snapshot = ['update_id' => '9164902', 'bids' => [['100', '1']], 'asks' => [['101', '2']]];
+$book->apply(['pre_update_id' => '9164899', 'last_update_id' => '9164901', 'bids' => [], 'asks' => []]);
+$check($book->resyncs === $before + 1, 'a gap in the update ids triggers a resync');
+$check($book->ready === true && $book->update_id === '9164902', 'the resync leaves the book on the new snapshot');
+$check($book->bids['100'] === '1', 'the resync replaces the levels with the snapshot');
+
+// a snapshot that stays older than the buffered events leaves the book unready
+$stale = new SnapshotProbe();
+$stale->snapshot = ['update_id' => '10', 'bids' => [['1', '1']], 'asks' => [['2', '1']]];
+$unready = new OrderBook('BTCUSDT', $stale);
+$unready->apply(['pre_update_id' => '98', 'last_update_id' => '99', 'bids' => [], 'asks' => []]);
+$check($unready->ready === false && $unready->error !== null, 'a snapshot older than the events is refused');
+
+$old = $book->applied;
+$book->apply(['pre_update_id' => '9164000', 'last_update_id' => '9164001', 'bids' => [['1', '1']], 'asks' => []]);
+$check($book->applied === $old && !isset($book->bids['1']), 'an event older than the book is ignored');
+
+$depth = $book->depth(1);
+$check(count($depth['bids']) === 1 && $depth['update_id'] === '9164902', 'the book renders as a depth payload');
+
+// ---- the websocket framing, over a stream in memory instead of a socket
+class SocketProbe extends Socket
+{
+    public function attach($handle)
+    {
+        $this->handle = $handle;
+        return $this;
+    }
+
+    public static function server_frame(int $opcode, string $payload, bool $final = true): string
+    {
+        $length = strlen($payload);
+        $header = chr(($final ? 0x80 : 0x00) | $opcode);
+        if ($length < 126) $header .= chr($length);
+        elseif ($length < 65536) $header .= chr(126) . pack('n', $length);
+        else $header .= chr(127) . pack('J', $length);
+        return $header . $payload;
+    }
+}
+
+$handle = fopen('php://temp', 'r+');
+$socket = (new SocketProbe('wss://example.test/ws'))->attach($handle);
+$check($socket->text('ping') === true, 'a text frame is written');
+rewind($handle);
+$written = stream_get_contents($handle);
+$check(ord($written[0]) === 0x81, 'the frame is a final text frame');
+$check((ord($written[1]) & 0x80) === 0x80, 'a client frame is masked');
+$check((ord($written[1]) & 0x7F) === 4, 'the payload length is in the header');
+$mask = substr($written, 2, 4);
+$masked = substr($written, 6);
+$unmasked = '';
+for ($index = 0; $index < strlen($masked); $index++)
+    $unmasked .= $masked[$index] ^ $mask[$index % 4];
+$check($unmasked === 'ping', 'the masked payload unmasks to what was sent');
+
+$handle = fopen('php://temp', 'r+');
+fwrite($handle, SocketProbe::server_frame(Socket::OP_TEXT, '{"event_rep":"","channel":"system"}'));
+fwrite($handle, SocketProbe::server_frame(Socket::OP_TEXT, '{"a":1}', false));
+fwrite($handle, SocketProbe::server_frame(Socket::OP_CONTINUATION, '{"b":2}'));
+fwrite($handle, SocketProbe::server_frame(Socket::OP_TEXT, str_repeat('x', 200)));
+rewind($handle);
+$socket = (new SocketProbe('wss://example.test/ws'))->attach($handle);
+$first = $socket->receive(1);
+$check($first && $first['payload'] === '{"event_rep":"","channel":"system"}', 'a server frame is read back');
+$second = $socket->receive(1);
+$check($second && $second['payload'] === '{"a":1}{"b":2}', 'a fragmented message is assembled');
+$third = $socket->receive(1);
+$check($third && strlen($third['payload']) === 200, 'a two byte length is read');
+
 // ---- the split between the base connector and the HTTP one
 $check(is_subclass_of('iAmirNet\Exchange\HttpConnector', 'iAmirNet\Exchange\Connector'), 'the HTTP connector builds on the base one');
 $check((new ReflectionClass('iAmirNet\Exchange\Connector'))->isAbstract(), 'the base connector is abstract');
@@ -219,5 +220,19 @@ $one = substr(deflate_add($context, '{"a":1}', ZLIB_SYNC_FLUSH), 0, -4);
 $two = substr(deflate_add($context, '{"a":2}', ZLIB_SYNC_FLUSH), 0, -4);
 $check($kept->unpack($one) === '{"a":1}' && $kept->unpack($two) === '{"a":2}', 'a kept context inflates a stream of messages');
 $check($probe->unpack('not deflate at all') === 'not deflate at all', 'a payload that is not compressed is returned as it is');
+
+// ---- the heartbeat goes out on a beat, busy stream or not
+class BeatProbe extends Stream
+{
+    const URL = 'wss://example.test/ws';
+    const URL_BACKUP = '';
+    public $pings = 0;
+    public function ping(): bool { $this->pings++; return true; }
+    public function beatAt(float $seen, float $pinged): int { $this->seen = $seen; $this->pinged = $pinged; $this->beat(); return $this->pings; }
+}
+$now = microtime(true);
+$check((new BeatProbe())->beatAt($now, $now - 16) === 1, 'a heartbeat goes out on its beat while messages keep arriving');
+$check((new BeatProbe())->beatAt($now - 60, $now - 5) === 0, 'no second heartbeat goes out before its beat comes round');
+$check((new BeatProbe(['heartbeat' => 0]))->beatAt($now, $now - 60) === 0, 'a heartbeat of zero sends none');
 
 echo "ok: {$checks} checks passed" . PHP_EOL;
